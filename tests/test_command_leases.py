@@ -36,6 +36,25 @@ def test_async_command_is_freshly_checked_and_original_expiry_is_not_renewed():
     assert gate.active is None and gate.expirations == 1
 
 
+def test_downstream_deadline_follows_selected_proposal_and_history():
+    gate, obs, proposal = setup()
+    gate.bound_to_proposal = True
+    obs = replace(obs, dt=.1)
+    old = replace(proposal, valid_until=10.02)
+    gate.step(obs, task_epoch='task-a', map_revision=1, proposal=old)
+    assert gate.last_deadline == pytest.approx(10.02)
+    # A new accepted proposal may outlive the old one, with its own proof.
+    new = replace(proposal, sequence=2, issued_at=10.01, valid_until=10.2)
+    gate.step(at(obs, 10.01), task_epoch='task-a', map_revision=1, proposal=new)
+    assert gate.last_deadline == pytest.approx(10.11)
+    assert gate._executed[-1][2] == gate.last_deadline
+    # A rejected proposal cannot extend the accepted one near expiry.
+    bad = replace(proposal, sequence=3, task_epoch='other', valid_until=10.3)
+    gate.step(at(obs, 10.19), task_epoch='task-a', map_revision=1, proposal=bad)
+    assert gate.last_deadline == pytest.approx(10.2)
+    assert gate._executed[-1][2] == gate.last_deadline
+
+
 @pytest.mark.parametrize('change, reason', [
     ({'task_epoch': 'old'}, 'proposal_version_mismatch'),
     ({'map_revision': 2}, 'proposal_version_mismatch'),

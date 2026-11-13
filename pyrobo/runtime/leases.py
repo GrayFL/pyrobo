@@ -34,7 +34,7 @@ class LeaseExecutor:
     Delayed commands may still be useful, but their old safety evidence is not:
     every executed command is independently checked against the current state.
     """
-    def __init__(self, guard, *, max_result_age=.25, max_horizon=.3):
+    def __init__(self, guard, *, max_result_age=.25, max_horizon=.3, bound_to_proposal=False):
         if not 0 < max_result_age <= max_horizon <= guard.config.max_control_dt:
             raise ValueError('result age and horizon must fit the safety control interval')
         if max_horizon > guard.plant.config.timeout:
@@ -45,6 +45,8 @@ class LeaseExecutor:
         self.accepted = self.rejected = self.expirations = 0
         self.last_rejection = ''
         self._executed = deque()
+        self.bound_to_proposal = bool(bound_to_proposal)
+        self.last_deadline = None
 
     def step(self, observation, *, task_epoch, map_revision, proposal=None, enabled=True):
         """`observation.dt` must cover the downstream actuator's entire lease.
@@ -53,6 +55,10 @@ class LeaseExecutor:
         this executor. Expired downstream commands become finite-force estop.
         This assumes ordered, promptly applied actuator commands; hardware
         adapters must provide their own delivery/actuation error bounds.
+
+        With ``bound_to_proposal``, apply the returned command only until
+        ``last_deadline``. The proof still covers the full observation.dt;
+        history and the downstream lease end at the selected proposal expiry.
         """
         now = observation.timestamp
         reason = self.guard.input_reason(observation)
@@ -69,7 +75,10 @@ class LeaseExecutor:
             if now < self._executed[-1][0]:
                 raise ValueError('execution timestamps must be monotonic')
             self._executed.pop()
-        self._executed.append((now, result.command, now+observation.dt))
+        self.last_deadline = now+observation.dt
+        if self.bound_to_proposal and self.active is not None and result.command == self.active.command:
+            self.last_deadline = min(self.last_deadline, self.active.valid_until)
+        self._executed.append((now, result.command, self.last_deadline))
         cutoff = now-self.guard.config.max_state_age
         while len(self._executed) > 1 and self._executed[1][0] <= cutoff:
             self._executed.popleft()

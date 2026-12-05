@@ -23,6 +23,13 @@ def verified_stop(observation, predictor, space, world, *, mode='estop', reason=
     clearance = float(swept_clearances(predictor.codec.poses(batch.states), batch.sweep, world,
                                        predictor.footprint, observation.bounds, batch.valid_time_mask)[0])
     verified = bool(batch.stopped[0] and np.isfinite(batch.states).all() and np.isfinite(clearance) and clearance > 0)
+    if predictor.latency:
+        early = predictor.predict(state, native, observation.dt, mode=mode, stop_only=True, delayed=False)
+        early_clearance = float(swept_clearances(predictor.codec.poses(early.states), early.sweep, world,
+            predictor.footprint, observation.bounds, early.valid_time_mask)[0])
+        clearance = min(clearance, early_clearance)
+        verified &= bool(early.stopped[0] and np.isfinite(early.states).all()
+                         and np.isfinite(early_clearance) and early_clearance > 0)
     safety = assessment or (SafetyAssessment.SAFE_UNDER_MODEL if verified else SafetyAssessment.BRAKING_UNVERIFIED)
     return MotionResult(command, MotionStatus.BRAKING if verified else MotionStatus.EMERGENCY_STOP,
                         safety, selected_trajectory(batch, 0, observation, predictor.codec),

@@ -7,6 +7,7 @@ from graphmap.pose import Pose
 from scipy.spatial import QhullError, Voronoi, cKDTree
 
 from ..common import PlanResult, densify_path
+from ..clearance import ClearanceObjective
 from pyrobo.geometry.collision import PointObstacles
 from pyrobo.core.obstacles import Bounds2D
 from pyrobo.core.footprint import Footprint
@@ -16,6 +17,7 @@ from .dstar_lite import DStarLiteGraph
 
 @dataclass(frozen=True)
 class VoronoiConfig:
+    goal_heading_required: bool = True
     boundary_step: float = 0.5
     max_edge_length: float = 15.0
     connection_neighbors: int = 32
@@ -29,6 +31,7 @@ class VoronoiConfig:
     max_expansions: int = 10000
 
     def __post_init__(self):
+        if type(self.goal_heading_required) is not bool: raise ValueError("goal_heading_required must be boolean")
         for name in ("boundary_step", "max_edge_length", "path_spacing", "safety_distance", "time_budget"):
             positive(getattr(self, name), name)
         for name in ("clearance", "safety_weight"):
@@ -62,6 +65,13 @@ class VoronoiPlanner:
         self._nodes = np.empty((0, 2))
         self._dstar = None
         self._turn_rejections = {}
+        self._roadmap_key = None
+        self._roadmap = None
+
+    def reuse_roadmap(self, other):
+        """Share immutable geometry for a heading-only retry; D* stays separate."""
+        if other._roadmap is not None:
+            self._roadmap_key, self._roadmap = other._roadmap_key, other._roadmap
 
     @property
     def radius(self):
@@ -80,9 +90,11 @@ class VoronoiPlanner:
         if start.wrd_frame != frame or goal.wrd_frame != frame:
             raise ValueError("start, goal and obstacle frames must agree and be explicit")
         cfg, footprint = self.config, self.safety_footprint
+        goal_yaw = final[2] if cfg.goal_heading_required else None
         deadline = started + cfg.time_budget
-        diagnostics = {"reused_graph": False, "sites": 0, "vertices": 0, "edges": 0, "edge_checks": 0}
+        diagnostics = {"roadmap_only": True, "reused_graph": False, "sites": 0, "vertices": 0, "edges": 0, "edge_checks": 0}
         expansions = 0
+        objective = ClearanceObjective(obstacles, footprint, bounds, cfg.safety_distance, cfg.safety_weight)
 
         def finish(xy, status):
             return PlanResult(path_poses(xy, frame, start.ego_frame), status, expansions,
@@ -92,7 +104,7 @@ class VoronoiPlanner:
             if perf_counter() >= deadline:
                 raise _BudgetExhausted
 
-        def edge_cost(p, q):
+        def edge_cost(p, q, both=True):
             check_budget()
             if diagnostics["edge_checks"] >= cfg.max_edge_checks:
                 raise _BudgetExhausted
@@ -100,24 +112,21 @@ class VoronoiPlanner:
             length = float(np.linalg.norm(q - p))
             if (length > cfg.max_edge_length
                     or not obstacles.rectangle_segment_free(p, q, footprint, bounds)
-                    or not obstacles.rectangle_segment_free(q, p, footprint, bounds)):
+                    or (both and not obstacles.rectangle_segment_free(q, p, footprint, bounds))):
                 return np.inf
             # Samples influence preference only. Safety uses the exact whole edge above.
-            yaw = np.arctan2(q[1] - p[1], q[0] - p[0])
-            sample = np.column_stack((np.array([p, (p + q) / 2, q]), np.full(3, yaw)))
-            clearance = float(obstacles.clearances(sample, footprint, bounds).min())
-            penalty = max(0.0, 1.0 - clearance / cfg.safety_distance)
-            return max(length, 1e-12) * (1.0 + cfg.safety_weight * penalty)
+            return max(objective.edge(p, q), 1e-12)
 
         if obstacles.clearances([initial], footprint, bounds)[0] <= 0:
             return finish([], "invalid_start")
-        if obstacles.clearances([final], footprint, bounds)[0] <= 0:
+        if cfg.goal_heading_required and obstacles.clearances([final], footprint, bounds)[0] <= 0:
             return finish([], "invalid_goal")
-        if obstacles.path_free([a, b], footprint, bounds, start_yaw=initial[2], goal_yaw=final[2]):
-            self.reset()
-            return finish(densify_path(np.array([a, b]), cfg.path_spacing), "success")
-
-        signature = (bounds, frame, obstacles.point_radius, tuple(final), cfg, self.footprint)
+        # Terminal heading and wall-clock budget do not change graph geometry.
+        roadmap_cfg = replace(cfg, time_budget=1., goal_heading_required=True)
+        roadmap_key = (bounds, frame, obstacles.point_radius, roadmap_cfg, self.footprint, getattr(obstacles, 'cache_key', None))
+        cached_roadmap = (self._roadmap_key == roadmap_key and self._roadmap is not None
+                          and np.array_equal(self._roadmap[0], obstacles.xy))
+        signature = (*roadmap_key, cfg.goal_heading_required, tuple(final))
         reuse = self._signature == signature and np.array_equal(self._points, obstacles.xy)
         diagnostics["reused_graph"] = reuse
         try:
@@ -130,6 +139,15 @@ class VoronoiPlanner:
                 for (u, v), cost in self._turn_rejections.items():
                     graph.update_edge(u, v, cost)
                 self._turn_rejections.clear()
+            elif cached_roadmap:
+                _, vertices, base_edges = self._roadmap
+                nodes = np.vstack((vertices, a, b))
+                edges = {i: row.copy() for i, row in base_edges.items()}
+                edges[len(vertices)], edges[len(vertices)+1] = {}, {}
+                graph = DStarLiteGraph()
+                graph.init_graph(len(nodes)-2, len(nodes)-1, dict(enumerate(map(tuple, nodes))), edges)
+                self._turn_rejections.clear()
+                diagnostics['reused_roadmap'] = True
             else:
                 self.reset()
                 sites = self._sites(obstacles.xy, bounds)
@@ -148,7 +166,7 @@ class VoronoiPlanner:
                 mapping[valid] = np.arange(len(vertices))
                 nodes = np.vstack((vertices, a, b))
                 edges = {i: {} for i in range(len(nodes))}
-                for ridge in vor.ridge_vertices:
+                for ridge, generators in zip(vor.ridge_vertices, vor.ridge_points):
                     check_budget()
                     # -1 means an infinite ridge, never an index into the final vertex.
                     if len(ridge) != 2 or min(ridge) < 0:
@@ -156,9 +174,20 @@ class VoronoiPlanner:
                     u, v = mapping[ridge]
                     if u < 0 or v < 0 or u == v:
                         continue
+                    # Adjacent samples of the same wall create spurious outward
+                    # branches. Retain ridges supported by separated surfaces.
+                    middle = (nodes[u]+nodes[v])/2
+                    rays = sites[generators]-middle
+                    norm = np.linalg.norm(rays, axis=1)
+                    if rays[0]@rays[1] > .5*norm.prod():
+                        diagnostics['same_surface_ridges_removed'] = diagnostics.get('same_surface_ridges_removed', 0)+1
+                        continue
                     cost = edge_cost(nodes[u], nodes[v])
                     if np.isfinite(cost):
                         edges[u][v] = edges[v][u] = cost
+                self._roadmap_key = roadmap_key
+                self._roadmap = (obstacles.xy.copy(), vertices.copy(),
+                                 {i: edges[i].copy() for i in range(len(vertices))})
                 graph = DStarLiteGraph()
                 graph.init_graph(len(nodes) - 2, len(nodes) - 1,
                                  dict(enumerate(map(tuple, nodes))), edges)
@@ -167,20 +196,25 @@ class VoronoiPlanner:
             start_id, goal_id = len(nodes) - 2, len(nodes) - 1
             tree = cKDTree(nodes[:start_id])
 
-            def connections(position):
+            def connections(position, goal_endpoint=False):
                 if start_id == 0:
                     return {}
-                ids = np.atleast_1d(tree.query(position, k=min(cfg.connection_neighbors, start_id))[1])
+                ids = np.atleast_1d(tree.query(position, k=min(max(128,cfg.connection_neighbors), start_id))[1])
                 result = {}
                 for node_id in ids:
-                    cost = edge_cost(position, nodes[node_id])
+                    check_budget()
+                    p,q=(nodes[node_id],position) if goal_endpoint else (position,nodes[node_id])
+                    yaw=goal_yaw if goal_endpoint else initial[2]
+                    heading=np.arctan2(q[1]-p[1],q[0]-p[0])
+                    if yaw is not None and not obstacles.rotation_free(position,yaw,heading,footprint,bounds): continue
+                    cost=edge_cost(p,q,both=False)
                     if np.isfinite(cost):
                         result[int(node_id)] = cost
                 return result
 
             # Prepare both sets before mutating an existing incremental search.
             start_edges = connections(a)
-            goal_edges = None if reuse else connections(b)
+            goal_edges = None if reuse else connections(b,goal_endpoint=True)
             check_budget()
             nodes[start_id] = a
             graph.move_start(start_id, a)
@@ -213,7 +247,7 @@ class VoronoiPlanner:
                         rejected = (u, v)
                         break
                     previous = heading
-                if rejected is None and not obstacles.rotation_free(b, previous, final[2], footprint, bounds):
+                if rejected is None and goal_yaw is not None and not obstacles.rotation_free(b,previous,goal_yaw,footprint,bounds):
                     rejected = tuple(path_ids[-2:])
                 if rejected is None:
                     return finish(densify_path(nodes[path_ids], cfg.path_spacing), "success")

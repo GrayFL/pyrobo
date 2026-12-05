@@ -105,6 +105,13 @@ class ChassisDynamics:
         return (values, report) if diagnostics else values
 
     def _substep(self, old, commands, h, mode, *, diagnostics=False):
+        if (type(self.model) is DifferentialDrive and 0 < len(old) <= 16
+                and type(self.config.longitudinal_drag) is Drag and type(self.config.yaw_drag) is Drag):
+            from .differential_kernel import substep
+            return substep(old, commands, h, mode, self.config, self.model, diagnostics)
+        return self._substep_array(old, commands, h, mode, diagnostics=diagnostics)
+
+    def _substep_array(self, old, commands, h, mode, *, diagnostics=False):
         c, m = self.config, self.model
         diff = isinstance(m, DifferentialDrive)
         s = old.copy()
@@ -137,13 +144,16 @@ class ChassisDynamics:
         accel = np.clip(np.clip(a_goal, -limit, limit), old[:, 7] - c.linear_jerk * h, old[:, 7] + c.linear_jerk * h)
         force = _effort(0., v, accel, c.mass, 0., c.longitudinal_drag, h)
         if diff:
-            aa_goal = np.clip((turn - w) / c.yaw_time_constant, -c.yaw_acceleration, c.yaw_acceleration)
+            aa_goal = (turn - w) / c.yaw_time_constant
+            yaw_limit = np.where(w * aa_goal < 0, c.yaw_deceleration or c.yaw_acceleration, c.yaw_acceleration)
+            aa_goal = np.clip(aa_goal, -yaw_limit, yaw_limit)
             aa = np.clip(aa_goal, old[:, 8] - c.yaw_jerk * h, old[:, 8] + c.yaw_jerk * h)
             torque = _effort(0., w, aa, c.yaw_inertia, 0., c.yaw_drag, h)
             torque_limit = c.yaw_torque
         else:
             aa_goal = c.steering_frequency**2 * (turn - delta) - 2 * c.steering_damping * c.steering_frequency * rate
-            aa_goal = np.clip(aa_goal, -c.steering_acceleration, c.steering_acceleration)
+            steering_limit = np.where(rate * aa_goal < 0, c.steering_deceleration or c.steering_acceleration, c.steering_acceleration)
+            aa_goal = np.clip(aa_goal, -steering_limit, steering_limit)
             aa = np.clip(aa_goal, old[:, 9] - c.steering_jerk * h, old[:, 9] + c.steering_jerk * h)
             torque = _effort(delta, rate, aa, c.steering_inertia, spring, c.steering_drag, h)
             torque_limit = c.steering_torque
@@ -191,6 +201,29 @@ class ChassisDynamics:
             s[:, 3] = np.where(v * s[:, 3] < 0, 0., s[:, 3])
             if diff:
                 s[:, 4] = np.where(w * s[:, 4] < 0, 0., s[:, 4])
+        if c.enforce_acceleration_limits:
+            dv = s[:, 3] - v
+            bound = np.where(v*dv < 0, c.brake_acceleration, c.drive_acceleration)*h
+            s[:, 3] = v + np.clip(dv, -bound, bound)
+            if diff:
+                dw = s[:, 4] - w
+                bound = np.where(w*dw < 0, c.yaw_deceleration or c.yaw_acceleration, c.yaw_acceleration)*h
+                s[:, 4] = w + np.clip(dw, -bound, bound)
+        if c.clamp_velocity_reference and mode == 'track':
+            s[:, 3] = np.where((vr-v)*(vr-s[:, 3])<=0, vr, s[:, 3])
+            if diff:
+                s[:, 4] = np.where((turn-w)*(turn-s[:, 4])<=0, turn, s[:, 4])
+        if c.clamp_velocity_reference:
+            # A reversal first reaches rest. Residual jerk/acceleration must not
+            # launch a resting axis opposite to its requested direction.
+            s[:, 3] = np.where((v*s[:, 3]<0) | ((abs(v)<c.stop_epsilon) & (s[:, 3]*vr<0)), 0., s[:, 3])
+            if diff:
+                s[:, 4] = np.where((w*s[:, 4]<0) | ((abs(w)<c.stop_epsilon) & (s[:, 4]*turn<0)), 0., s[:, 4])
+            # A zero reference may dissipate momentum but must never create
+            # reverse motion from residual acceleration/jerk state at rest.
+            s[:, 3] = np.where((vr == 0) & (v * s[:, 3] <= 0), 0., s[:, 3])
+            if diff:
+                s[:, 4] = np.where((turn == 0) & (w * s[:, 4] <= 0), 0., s[:, 4])
         rest = (mode != "track") | (vr == 0)
         s[:, 3] = np.where(rest & (np.abs(s[:, 3]) < c.stop_epsilon) & (np.abs((s[:, 3] - v) / h) < .02), 0., s[:, 3])
         if diff:

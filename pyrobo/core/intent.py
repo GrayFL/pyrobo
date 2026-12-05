@@ -34,6 +34,7 @@ class MotionRequest:
     max_heading_deviation: float = 1.2
     stop_mode: str = 'estop'
     source: str = 'navigation'
+    allow_alignment: bool = True
 
     def __post_init__(self):
         object.__setattr__(self, 'policy', MotionPolicy(self.policy))
@@ -65,6 +66,8 @@ class MotionRequest:
             raise TypeError('desired velocity must be Twist2D')
         if self.stop_mode not in ('soft_stop', 'estop'):
             raise ValueError('invalid stop mode')
+        if type(self.allow_alignment) is not bool:
+            raise ValueError('allow_alignment must be boolean')
         if not self.source:
             raise ValueError('request source must be named')
 

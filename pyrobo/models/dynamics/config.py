@@ -45,7 +45,9 @@ class DynamicsConfig:
     drive_acceleration: float = .9
     brake_acceleration: float = 1.2
     yaw_acceleration: float = 2.5
+    yaw_deceleration: float | None = None
     steering_acceleration: float = 6.0
+    steering_deceleration: float | None = None
     linear_jerk: float = 3.0
     yaw_jerk: float = 8.0
     steering_jerk: float = 40.0
@@ -55,11 +57,17 @@ class DynamicsConfig:
     substep: float = .02
     timeout: float = .3
     stop_epsilon: float = 1e-4
+    enforce_acceleration_limits: bool = False
+    clamp_velocity_reference: bool = False
 
     def __post_init__(self):
         nonnegative = {"drive_force", "brake_force", "wheel_force", "yaw_torque", "steering_torque",
                        "steering_spring", "steering_speed_spring", "friction"}
+        if type(self.enforce_acceleration_limits) is not bool or type(self.clamp_velocity_reference) is not bool:
+            raise ValueError('enforce_acceleration_limits must be boolean')
         for name, value in vars(self).items():
-            if not isinstance(value, Drag):
+            if name in ('enforce_acceleration_limits', 'clamp_velocity_reference'):
+                continue
+            if value is not None and not isinstance(value, Drag):
                 positive(value, name, zero=name in nonnegative)
 

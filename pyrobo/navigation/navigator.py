@@ -1,5 +1,5 @@
 """Global task lifecycle and reversible progress, independent of local algorithm."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from time import perf_counter
 
 import numpy as np
@@ -69,21 +69,28 @@ class Navigator:
         self.max_cloud_age, self.retry_interval, self.stall_timeout = max_cloud_age, retry_interval, stall_timeout
         self.reset()
 
-    def reset(self):
-        for component in (self.planner, self.optimizer, self.index):
+    def reset(self, *, preserve_planner=False):
+        components = (self.optimizer, self.index) if preserve_planner else (self.planner, self.optimizer, self.index)
+        for component in components:
             reset = getattr(component, 'reset', None)
             if reset is not None:
                 reset()
         self._path = np.empty((0, 2))
+        self._path_world = None
         self._goal_pose, self._signature = None, None
         self._observation, self._last_timestamp = None, None
         self._last_plan = -np.inf
         self._progress_position, self._progress_time = None, None
+        self._progress_heading_error = None
         self.tracker, self.progress = PathTracker(), None
         self._planning = {}
         self._planner_status, self._replanned = 'cached', False
         self.status = NavigationStatus.NO_PATH
         self.last_motion = None
+
+    @property
+    def planning_diagnostics(self):
+        return {'status': self._planner_status, **self._planning}
 
     @property
     def goal(self):
@@ -104,8 +111,14 @@ class Navigator:
         if self.goal is None:
             return False, False
         current, goal = planar_state(observation.chassis.pose), planar_state(self.goal)
-        return (np.linalg.norm(current[:2] - goal[:2]) <= self.settings.goal_tolerance,
-                abs(float(wrap_angle(current[2] - goal[2]))) <= self.settings.yaw_tolerance)
+        at_position = np.linalg.norm(current[:2] - goal[:2]) <= self.settings.goal_tolerance
+        at_heading = not self.settings.goal_heading_required or abs(float(wrap_angle(current[2] - goal[2]))) <= self.settings.yaw_tolerance
+        # A tolerance disk can include poses from which the body cannot rotate.
+        # Continue toward the planned goal until the complete alignment fits.
+        if at_position and not at_heading and self.command_space.can_spin:
+            at_position = self.index.get(observation.obstacles).rotation_free(
+                current[:2], current[2], goal[2], self.footprint, observation.bounds)
+        return at_position, at_heading
 
     def observe(self, observation: RobotObservation, *, goal: Pose | None = None):
         """Update progress and invalidate unsafe paths without solving local motion."""
@@ -126,33 +139,40 @@ class Navigator:
             return self.progress
         self._replanned, self._planner_status, self._planning = False, 'cached', {}
         if signature != self._signature:
-            reset = getattr(self.planner, 'reset', None)
-            if reset:
-                reset()
+            # A planner owns its map/goal cache key. Changing a task goal must
+            # not discard an immutable roadmap before it can decide to reuse it.
             self._path = np.empty((0, 2))
             self.tracker.reset()
             self._last_plan = -np.inf
             self._progress_position, self._progress_time = current[:2].copy(), o.timestamp
+            self._progress_heading_error = None
             self._signature = signature
         self._observation, self._last_timestamp = o, o.timestamp
         self.progress = self.tracker.update(o.chassis.pose, self.settings.lookahead) if len(self._path) else None
         at_position, at_heading = self._at_goal(o)
         if self.progress is not None and (not at_position or (not self.command_space.can_spin and not at_heading)):
-            if not self.index.get(o.obstacles).path_free(self.progress.remaining.position[:, :2], self.footprint,
-                                                        o.bounds, goal_yaw=planar_state(self.goal)[2]):
-                self._path, self.progress, self._last_plan = np.empty((0, 2)), None, -np.inf
+            world = self.index.get(o.obstacles)
+            # A suffix of an already checked path remains valid in the same
+            # immutable collision snapshot. Local rollout still checks every
+            # live obstacle and the measured pose on every control cycle.
+            if world is not self._path_world:
+                if not world.path_free(self.progress.remaining.position[:, :2], self.footprint,
+                                       o.bounds, goal_yaw=planar_state(self.goal)[2] if self.settings.goal_heading_required else None):
+                    self._path, self.progress, self._last_plan = np.empty((0, 2)), None, -np.inf
+                self._path_world = world
         return self.progress
 
     def suspend_tracking(self, observation):
         """Keep the stall clock from treating deliberate manual/paused motion as failure."""
         self._progress_position = planar_state(observation.chassis.pose)[:2].copy()
         self._progress_time = observation.timestamp
+        self._progress_heading_error = None
 
     def _plan(self, o):
         goal, current = planar_state(self.goal), planar_state(o.chassis.pose)
         planning_goal, approach = self.goal, None
         distance = self.command_space.goal_approach_distance(self.settings.lookahead)
-        if distance > 0:
+        if distance > 0 and self.settings.goal_heading_required:
             direction = np.array([np.cos(goal[2]), np.sin(goal[2])])
             offset = current[:2] - goal[:2]
             on_approach = (-distance <= offset @ direction <= 0 and
@@ -170,6 +190,7 @@ class Navigator:
         self._last_plan, self._replanned = o.timestamp, True
         self._planner_status = plan.status if plan else 'invalid_goal_approach'
         if plan is not None:
+            self.settings = replace(self.settings,goal_heading_required=plan.diagnostics.get('goal_heading_required',self.settings.goal_heading_required))
             self._planning = {**plan.diagnostics, 'elapsed': plan.elapsed, 'extensions': plan.extensions}
             poses = plan.path.poses if isinstance(plan.path, Path) else plan.path
             Path(poses)
@@ -178,17 +199,55 @@ class Navigator:
             self._path = poses.position[:, :2].copy() if plan.success else np.empty((0, 2))
             if plan.success and approach is not None:
                 self._path = np.vstack((self._path, goal[:2]))
+        self._path_world = None
         if len(self._path):
             self.tracker.set_path(self.path.poses)
             self.progress = self.tracker.update(o.chassis.pose, self.settings.lookahead)
 
-    def make_motion_request(self, observation: RobotObservation, *, goal=None):
+    def install_path(self, path, observation: RobotObservation, *, goal=None):
+        """Install an independently planned route without resetting progress each tick.
+
+        Transport generation/map/freshness validation belongs to the caller.
+        This method validates frame and geometry against this observation.
+        """
+        self.observe(observation, goal=goal)
+        route = path if isinstance(path, Path) else Path(path)
+        if route.frame != observation.frame:
+            raise ValueError('route and observation frames must agree')
+        xy = route.xy
+        if np.array_equal(self._path, xy):
+            return
+        if len(xy) and not self.index.get(observation.obstacles).path_free(
+                xy, self.footprint, observation.bounds,
+                goal_yaw=planar_state(self.goal)[2] if self.goal is not None and self.settings.goal_heading_required else None):
+            raise ValueError('installed path is obstructed')
+        self._path = xy.copy()
+        self._progress_heading_error = None
+        self._path_world = self.index.get(observation.obstacles)
+        if len(xy):
+            self.tracker.set_path(route.poses)
+            self.progress = self.tracker.update(observation.chassis.pose, self.settings.lookahead)
+        else:
+            self.tracker.reset()
+            self.progress = None
+        self._last_plan = observation.timestamp
+
+    def make_motion_request(self, observation: RobotObservation, *, goal=None, allow_planning=True):
         self.observe(observation, goal=goal)
         o, cfg = observation, self.settings
         at_position, at_heading = self._at_goal(o)
         current = planar_state(o.chassis.pose)
-        if self._progress_position is None or np.linalg.norm(current[:2] - self._progress_position) > .15 or at_position:
+        heading_error = None
+        if self.progress is not None and self.command_space.can_spin:
+            delta = self.progress.target.translation[:2]-current[:2]
+            heading_error = abs(float(wrap_angle(np.arctan2(delta[1], delta[0])-current[2])))
+        turning_progress = (heading_error is not None and self._progress_heading_error is not None
+                            and heading_error < self._progress_heading_error-.1)
+        if self._progress_position is None or np.linalg.norm(current[:2] - self._progress_position) > .15 or at_position or turning_progress:
             self.suspend_tracking(o)
+            self._progress_heading_error = heading_error
+        elif heading_error is not None and self._progress_heading_error is None:
+            self._progress_heading_error = heading_error
         elif o.timestamp - self._progress_time > self.stall_timeout:
             self._path, self.progress, self._last_plan = np.empty((0, 2)), None, -np.inf
             self._progress_time = o.timestamp
@@ -196,7 +255,7 @@ class Navigator:
             self.status = NavigationStatus.NO_PATH
             return MotionRequest(MotionPolicy.STOP, o.timestamp)
         if not at_position or (not self.command_space.can_spin and not at_heading):
-            if not len(self._path) and o.timestamp - self._last_plan >= self.retry_interval:
+            if allow_planning and not len(self._path) and o.timestamp - self._last_plan >= self.retry_interval:
                 self._plan(o)
         if at_position and at_heading:
             stopped = max(abs(o.chassis.velocity.linear), abs(o.chassis.velocity.angular)) < 1e-3
@@ -215,7 +274,8 @@ class Navigator:
         return MotionRequest(MotionPolicy.NAVIGATION, o.timestamp, path=local_path, goal=self.goal,
                              local_target=progress.target if progress else None,
                              remaining_path=Path(progress.remaining) if progress else None,
-                             remaining_distance=progress.remaining_distance if progress else None)
+                             remaining_distance=progress.remaining_distance if progress else None,
+                             allow_alignment=bool(at_position))
 
     def navigation_output(self, observation, motion, *, elapsed=0.):
         self.last_motion = motion

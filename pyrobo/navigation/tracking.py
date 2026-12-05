@@ -118,12 +118,27 @@ def path_lookahead(xy, position, distance):
     return remaining[index] + ratio * (remaining[index + 1] - remaining[index]), remaining
 
 
-def polyline_distances(points, xy):
+def polyline_distances(points, xy, *, return_progress=False, max_progress=None):
     """Exact distance to segments, including sparse paths and repeated vertices."""
     if len(xy) == 1:
-        return np.linalg.norm(points - xy[0], axis=1)
+        distance = np.linalg.norm(points - xy[0], axis=1)
+        return (distance, np.zeros(len(points))) if return_progress else distance
     vectors = np.diff(xy, axis=0)
     offsets = points[:, None, :] - xy[None, :-1, :]
     squared = np.einsum("ij,ij->i", vectors, vectors)
     fraction = np.clip(np.einsum("mij,ij->mi", offsets, vectors) / np.maximum(squared, 1e-30), 0, 1)
-    return np.linalg.norm(offsets - fraction[..., None] * vectors, axis=2).min(axis=1)
+    if not return_progress and max_progress is None:
+        return np.linalg.norm(offsets - fraction[..., None] * vectors, axis=2).min(axis=1)
+    lengths = np.sqrt(squared)
+    starts = np.r_[0., np.cumsum(lengths)[:-1]]
+    if max_progress is not None:
+        fraction = np.minimum(fraction, np.clip((max_progress-starts)/np.maximum(lengths, 1e-30), 0, 1))
+    distances = np.linalg.norm(offsets - fraction[..., None] * vectors, axis=2)
+    if max_progress is not None:
+        distances[:, starts > max_progress] = np.inf
+    arcs = starts + fraction*lengths
+    # At a crossing, equal-distance projections must keep the earlier branch.
+    indices = np.argmin(distances + 1e-10*arcs, axis=1)
+    rows = np.arange(len(points))
+    distance = distances[rows, indices]
+    return (distance, arcs[rows, indices]) if return_progress else distance

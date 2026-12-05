@@ -78,6 +78,13 @@ class SafetyGuard:
             world = self.index.get(observation.obstacles)
             clearance = swept_clearances(self.plant.codec.poses(batch.states), batch.sweep, world,
                                          self.footprint, observation.bounds, batch.valid_time_mask)[0]
+            if self.predictor.latency:
+                early = self.predictor.predict(state, native, observation.dt, stop_only=True,
+                                               mode=result.command.mode, delayed=False)
+                clearance = min(clearance, swept_clearances(self.plant.codec.poses(early.states), early.sweep,
+                    world, self.footprint, observation.bounds, early.valid_time_mask)[0])
+                if not early.stopped[0] or not np.isfinite(early.states).all():
+                    return self.stop(observation, reason='immediate_delivery_unverified')
             if not np.isfinite(clearance):
                 return self.stop(observation, reason='collision_query_invalid', assessment=SafetyAssessment.MODEL_INVALID)
             if not batch.stopped[0] or clearance <= 0:

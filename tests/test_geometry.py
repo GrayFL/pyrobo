@@ -108,7 +108,7 @@ def test_long_rectangle_uses_narrow_corridor_rejected_by_outer_circle(planner_na
     bounds = Bounds2D(-3, 3, -.4, .4)
     obstacles = PointObstacles(World2D(bounds).point_cloud())
     planner = (RRTConnect(RRTConnectConfig(clearance=0), footprint) if planner_name == "rrt"
-               else VoronoiPlanner(VoronoiConfig(clearance=0), footprint))
+               else VoronoiPlanner(VoronoiConfig(clearance=0, time_budget=2.), footprint))
     assert not obstacles.segment_free([-2, 0], [2, 0], footprint.radius, bounds)
     result = planner.plan(pose2d(-2, 0), pose2d(2, 0), obstacles, bounds)
     assert result.success

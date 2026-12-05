@@ -58,19 +58,62 @@ class PointObstacles:
         clearance = nearest - radius - self.point_radius
         near = np.flatnonzero(clearance < 0.25 + footprint.margin)
         if len(near):
-            neighbors = self.tree.query_ball_point(xy[near], radius + self.point_radius + footprint.margin + 0.25)
+            reach = radius + self.point_radius + footprint.margin + .25
+            groups = []
+            if len(near) >= 24:
+                center = xy[near].mean(axis=0)
+                spread = np.linalg.norm(xy[near]-center, axis=1).max()
+                if spread <= .25:
+                    groups = [near]
+                    near = np.empty(0, dtype=int)
+                else:
+                    # Long/braking trajectories need several shared neighborhoods.
+                    # Group only the queries, never the obstacle points or poses.
+                    cells = np.floor(xy[near]/.25).astype(np.int64)
+                    _, labels, counts = np.unique(cells, axis=0, return_inverse=True, return_counts=True)
+                    groups = [near[labels == key] for key in np.flatnonzero(counts >= 24)]
+                    near = near[counts[labels] < 24]
+            for group in groups:
+                center = xy[group].mean(axis=0)
+                spread = np.linalg.norm(xy[group]-center, axis=1).max()
+                # The enclosing query contains every original query ball.
+                ids = self.tree.query_ball_point(center, reach+spread)
+                clearance[group] = footprint.margin+.25
+                if ids:
+                    points = self.xy[ids]
+                    chunk = max(1, 250_000//len(points))
+                    for start in range(0, len(group), chunk):
+                        rows = group[start:start+chunk]
+                        qx = points[None, :, 0]-xy[rows, None, 0]
+                        qy = points[None, :, 1]-xy[rows, None, 1]
+                        dx = abs(c[rows, None]*qx+sn[rows, None]*qy)-hx
+                        dy = abs(-sn[rows, None]*qx+c[rows, None]*qy)-hy
+                        # Reduce squared exterior distance before taking its root.
+                        # If any point is inside, its exterior distance is zero;
+                        # otherwise all interior distances are zero. Thus these
+                        # two minima give the exact minimum signed distance.
+                        outside2 = np.maximum(dx, 0)**2 + np.maximum(dy, 0)**2
+                        inside = np.minimum(np.maximum(dx, dy).min(axis=1), 0)
+                        signed = np.sqrt(outside2.min(axis=1)) + inside
+                        clearance[rows] = np.minimum(footprint.margin+.25, signed-self.point_radius)
+            if not len(near):
+                return (np.minimum(clearance, bound)-footprint.margin).reshape(shape)
+            neighbors = self.tree.query_ball_point(xy[near], reach, return_sorted=False)
             lengths = np.fromiter(map(len, neighbors), dtype=int, count=len(near))
             if lengths.sum():
                 rows = np.repeat(near, lengths)
                 ids = np.concatenate(neighbors).astype(int)
                 q = self.xy[ids] - xy[rows]
-                local = np.column_stack((c[rows] * q[:, 0] + sn[rows] * q[:, 1],
-                                         -sn[rows] * q[:, 0] + c[rows] * q[:, 1]))
-                delta = np.abs(local) - [hx, hy]
-                signed = np.linalg.norm(np.maximum(delta, 0), axis=1) + np.minimum(delta.max(axis=1), 0)
-                # Outside this search ball clearance is >= margin + 0.25.
+                dx = abs(c[rows]*q[:, 0]+sn[rows]*q[:, 1])-hx
+                dy = abs(-sn[rows]*q[:, 0]+c[rows]*q[:, 1])-hy
+                signed = np.hypot(np.maximum(dx, 0), np.maximum(dy, 0)) + np.minimum(np.maximum(dx, dy), 0)
+                # Each neighborhood is contiguous. A segmented reduction gives
+                # the same minimum without a scatter for every obstacle pair.
                 clearance[near] = footprint.margin + 0.25
-                np.minimum.at(clearance, rows, signed - self.point_radius)
+                present = lengths > 0
+                starts = np.r_[0, np.cumsum(lengths)[:-1]][present]
+                clearance[near[present]] = np.minimum(footprint.margin+.25,
+                    np.minimum.reduceat(signed-self.point_radius, starts))
         return (np.minimum(clearance, bound) - footprint.margin).reshape(shape)
 
     def rectangle_segment_free(self, a, b, footprint: Footprint, bounds: Bounds2D) -> bool:
@@ -111,6 +154,27 @@ class PointObstacles:
             intervals = pending
         return False
 
+    def rotations_free(self, xy, first, last, footprint: Footprint, bounds: Bounds2D):
+        """The same adaptive rotation proof, batched across independent centers."""
+        xy = np.asarray(xy, dtype=float).reshape(-1, 2)
+        lo = np.broadcast_to(first, (len(xy),)).copy()
+        hi = lo + wrap_angle(np.broadcast_to(last, lo.shape)-lo)
+        ids = np.arange(len(xy))
+        safe = np.ones(len(xy), dtype=bool)
+        for _ in range(12):
+            if not len(ids): return safe
+            states = np.column_stack((np.repeat(xy[ids], 2, axis=0), np.column_stack((lo, hi)).ravel()))
+            clear = self.clearances(states, footprint, bounds).reshape(-1, 2)
+            failed = np.any(clear <= 0, axis=1)
+            safe[ids[failed]] = False
+            pending = (~failed) & (clear.min(axis=1) <= footprint.radius*abs(hi-lo)/2)
+            ids, lo, hi = ids[pending], lo[pending], hi[pending]
+            mid = (lo+hi)/2
+            ids = np.repeat(ids, 2)
+            lo, hi = np.column_stack((lo, mid)).ravel(), np.column_stack((mid, hi)).ravel()
+        safe[ids] = False
+        return safe
+
     def path_free(self, xy, footprint: Footprint, bounds: Bounds2D, *,
                   start_yaw: float | None = None, goal_yaw: float | None = None) -> bool:
         """Check straight sweeps and the rotation envelope at every corner."""
@@ -126,12 +190,40 @@ class PointObstacles:
         delta = np.diff(xy, axis=0)
         headings = np.arctan2(delta[:, 1], delta[:, 0])
         previous = start_yaw if start_yaw is not None else (headings[0] if len(headings) else 0.)
-        for i, heading in enumerate(headings):
-            if not self.rotation_free(xy[i], previous, heading, footprint, bounds):
-                return False
-            if not self.rectangle_segment_free(xy[i], xy[i + 1], footprint, bounds):
-                return False
-            previous = heading
-        return self.rotation_free(xy[-1], previous, goal_yaw if goal_yaw is not None else previous,
-                                  footprint, bounds)
+        if (type(self).rotation_free is not PointObstacles.rotation_free
+                or type(self).rectangle_segment_free is not PointObstacles.rectangle_segment_free):
+            for i, heading in enumerate(headings):
+                if not self.rotation_free(xy[i], previous, heading, footprint, bounds): return False
+                if not self.rectangle_segment_free(xy[i], xy[i+1], footprint, bounds): return False
+                previous = heading
+            return self.rotation_free(xy[-1], previous, goal_yaw if goal_yaw is not None else previous,
+                                      footprint, bounds)
+        if not len(headings):
+            return self.rotation_free(xy[0], previous, goal_yaw if goal_yaw is not None else previous,
+                                      footprint, bounds)
+        first = np.r_[previous, headings]
+        last = np.r_[headings, goal_yaw if goal_yaw is not None else headings[-1]]
+        lo, hi, centers = first, first + wrap_angle(last-first), xy
+        # All corners share one rectangle. Batch the same adaptive rotation
+        # proof instead of dispatching many tiny KD-tree/NumPy queries.
+        for _ in range(12):
+            states = np.column_stack((np.repeat(centers, 2, axis=0), np.column_stack((lo, hi)).ravel()))
+            clear = self.clearances(states, footprint, bounds).reshape(-1, 2)
+            if np.any(clear <= 0): return False
+            pending = clear.min(axis=1) <= footprint.radius * abs(hi-lo) / 2
+            if not pending.any(): break
+            mid = (lo[pending]+hi[pending])/2
+            lo, hi = np.column_stack((lo[pending], mid)).ravel(), np.column_stack((mid, hi[pending])).ravel()
+            centers = np.repeat(centers[pending], 2, axis=0)
+        else:
+            return False
+        lengths = np.linalg.norm(delta, axis=1)
+        # An enlarged common shape proves most translations in one query.
+        # Ambiguous edges retain the original exact individual sweep check.
+        shape = Footprint(footprint.length+float(lengths.max()), footprint.width,
+                          footprint.margin, footprint.offset_x)
+        states = np.column_stack(((xy[:-1]+xy[1:])/2, headings))
+        proven = self.clearances(states, shape, bounds) > 0
+        return all(self.rectangle_segment_free(xy[i], xy[i+1], footprint, bounds)
+                   for i in np.flatnonzero(~proven))
 

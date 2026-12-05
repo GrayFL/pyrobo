@@ -52,7 +52,7 @@ class NavigationPolicy:
             remaining = request.remaining_path.xy if request.remaining_path is not None else xy
             remaining_distance = request.remaining_distance or 0.
         distance = np.linalg.norm(state[:2] - goal[:2])
-        near = distance <= config.goal_tolerance
+        near = distance <= config.goal_tolerance and request.allow_alignment
         direction = np.arctan2(target[1] - state[1], target[0] - state[0])
         error = float(wrap_angle(direction - state[2]))
         if space.can_spin and not near:
@@ -72,9 +72,15 @@ class NavigationPolicy:
         lo, hi = space.bounds()
         speed_limit = hi[0] * max(0. if space.can_spin else .25,
                                   np.cos(min(abs(error)/config.heading_slow_angle, 1)*np.pi/2))
+        curvature = 2*np.sin(error)/max(float(np.linalg.norm(target-state[:2])), .05)
+        if config.curvature_speed_limit and space.can_spin and mode == 'following':
+            # The current lookahead arc must be achievable with the available
+            # yaw rate. A shorter near-wall lookahead requires earlier braking.
+            speed_limit = min(speed_limit, hi[1]/max(abs(curvature), 1e-12))
         lo[0] = lo[0] if config.allow_reverse else 0.
         hi[0] = speed_limit
-        desired_turn = config.turn_gain * error
+        desired_turn = (curvature*speed_limit if config.curvature_speed_limit and space.can_spin
+                        and mode == 'following' else config.turn_gain*error)
         if mode == 'turning':
             desired_turn = self.turn_direction * min(hi[1], max(config.min_turn_yaw_rate, config.turn_gain*abs(error)))
         elif mode == 'turn_braking':
